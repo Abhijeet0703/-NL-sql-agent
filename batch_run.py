@@ -85,7 +85,7 @@ def main():
         )
 
         # Brief pause to respect API rate limits
-        time.sleep(5)
+        time.sleep(6)
 
     # ── Summary ──────────────────────────────────────────────────────
 

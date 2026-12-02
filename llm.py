@@ -30,9 +30,12 @@ class GeminiLLM:
     def generate_sql(self, question: str, schema: dict) -> dict:
         """Generate a SQL query from *question* and *schema*.
 
-        Returns {"sql": str, "tokens": dict, "duration_ms": float}.
+        Returns {"sql": str, "tokens": dict, "duration_ms": float,
+                 "tables_used": list}.
         """
-        schema_text = self._format_schema(schema)
+        # Smart schema selection: only send relevant tables
+        relevant = self._select_relevant_tables(question, schema)
+        schema_text = self._format_schema(relevant)
         prompt = (
             "You are a SQL expert. Given the database schema below and a "
             "natural language question, generate a valid SQLite SQL query "
@@ -45,14 +48,26 @@ class GeminiLLM:
             "- Use aliases for readability.\n"
             "- Handle NULL values appropriately.\n"
             "- Dates are stored as 'YYYY-MM-DD' strings.\n"
-            "- For 'this year' or 'current year', use 2026.\n\n"
+            "- For 'this year' or 'current year', use 2026.\n"
+            "- The orders table has a 'status' column with values: "
+            "delivered, shipped, pending, cancelled, returned.\n"
+            "- For revenue, sales, or financial calculations, EXCLUDE "
+            "orders with status 'cancelled' or 'returned' — only count "
+            "delivered, shipped, and pending orders.\n"
+            "- For cancellation/failure rate calculations, treat BOTH "
+            "'cancelled' and 'returned' as non-completed orders.\n\n"
             f"QUESTION: {question}\n\n"
             "SQL:"
         )
 
         text, tokens, duration = self._call(prompt)
         sql = self._clean_sql(text)
-        return {"sql": sql, "tokens": tokens, "duration_ms": duration}
+        return {
+            "sql": sql,
+            "tokens": tokens,
+            "duration_ms": duration,
+            "tables_sent": list(relevant.keys()),
+        }
 
     # ------------------------------------------------------------------
     # fix_sql
@@ -162,6 +177,84 @@ class GeminiLLM:
             }
         except Exception:
             return {"prompt": 0, "completion": 0, "total": 0}
+
+    @staticmethod
+    def _select_relevant_tables(question: str, schema: dict) -> dict:
+        """Pick only the tables the question needs, to reduce prompt tokens.
+
+        Strategy:
+        1. Match question keywords against table names and column names.
+        2. Add common synonyms (e.g., 'revenue' -> orders).
+        3. Follow foreign keys — if a table is relevant, include tables it
+           links to.
+        4. If nothing matches, fall back to the full schema (safe default).
+        """
+        q = question.lower()
+
+        # Map of keywords → table names they imply
+        keyword_map = {
+            # customers table
+            "customer": "customers",
+            "buyer": "customers",
+            "signup": "customers",
+            "city": "customers",
+            "state": "customers",
+            # products table
+            "product": "products",
+            "category": "products",
+            "stock": "products",
+            "expensive": "products",
+            "cheapest": "products",
+            "price": "products",
+            "inventory": "products",
+            # orders table
+            "order": "orders",
+            "revenue": "orders",
+            "sales": "orders",
+            "spent": "orders",
+            "pending": "orders",
+            "delivered": "orders",
+            "cancelled": "orders",
+            "returned": "orders",
+            "cancellation": "orders",
+            "busiest": "orders",
+            # order_items table
+            "item": "order_items",
+            "quantity": "order_items",
+            "sold": "order_items",
+            "popular": "order_items",
+        }
+
+        # Step 1: Find matching tables from keywords
+        matched = set()
+        for keyword, table in keyword_map.items():
+            if keyword in q:
+                matched.add(table)
+
+        # Step 2: Also check column names directly
+        for table, info in schema.items():
+            for col in info["columns"]:
+                if col["name"].replace("_", " ") in q or col["name"] in q:
+                    matched.add(table)
+
+        # Step 3: Follow foreign keys — if table A is matched and links to
+        # table B, include B too
+        expanded = set(matched)
+        for table in matched:
+            if table in schema:
+                for fk in schema[table]["foreign_keys"]:
+                    expanded.add(fk["references_table"])
+        # Reverse direction: if a matched table is referenced BY another
+        for table, info in schema.items():
+            for fk in info["foreign_keys"]:
+                if fk["references_table"] in matched:
+                    expanded.add(table)
+
+        # Step 4: Fallback — if nothing matched, send everything
+        if not expanded:
+            return schema
+
+        return {t: schema[t] for t in expanded if t in schema}
 
     @staticmethod
     def _format_schema(schema: dict) -> str:

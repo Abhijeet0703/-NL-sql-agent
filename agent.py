@@ -76,6 +76,7 @@ class NLSQLAgent:
             tool_input={
                 "question": question,
                 "schema_tables": list(schema.keys()),
+                "tables_sent": gen.get("tables_sent", list(schema.keys())),
             },
             tool_output={"sql": sql},
             duration_ms=gen["duration_ms"],
